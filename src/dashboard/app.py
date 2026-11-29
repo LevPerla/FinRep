@@ -4,7 +4,7 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
@@ -135,6 +135,33 @@ def _reference_refresh_due(rows: list[dict], now: datetime | None = None) -> boo
     return not timestamps or max(timestamps) < current - timedelta(days=FX_MAX_AGE_DAYS)
 
 
+def _fx_coverage_gaps(rows: list[dict], end: date) -> dict[str, date]:
+    dates_by_currency = {code: [] for code in config.UNIQUE_TICKERS if code != config.FX_BASE_CURRENCY}
+    for row in rows:
+        if row["currency"] in dates_by_currency:
+            rate_date = date.fromisoformat(row["date"])
+            if rate_date <= end:
+                dates_by_currency[row["currency"]].append(rate_date)
+
+    max_age = timedelta(days=FX_MAX_AGE_DAYS)
+    day = timedelta(days=1)
+    gaps = {}
+    for currency, dates in dates_by_currency.items():
+        if not dates:
+            gaps[currency] = end - max_age
+            continue
+        dates.sort()
+        for previous, following in zip(dates, dates[1:]):
+            # The next observation covers its own day, even if the previous one has expired.
+            if following - previous > max_age + day:
+                gaps[currency] = previous + day
+                break
+        else:
+            if end - dates[-1] > max_age:
+                gaps[currency] = dates[-1] + day
+    return gaps
+
+
 def _refresh_stale_reference_data(now: datetime | None = None, *, force_fx: bool = False,
                                   include_cpi: bool = True):
     if config.is_test_mode() or not config.use_sqlite_storage():
@@ -143,19 +170,28 @@ def _refresh_stale_reference_data(now: datetime | None = None, *, force_fx: bool
         database = config.active_database_path()
         current = now or datetime.now(timezone.utc)
         fx_result = cpi_result = no_update
-        if force_fx or _reference_refresh_due(fx_rates(database), current):
-            try:
-                end = pd.Timestamp(current.date())
+        try:
+            fx_rows = fx_rates(database)
+            end = current.date()
+            gaps = _fx_coverage_gaps(fx_rows, end)
+            refresh_recent = force_fx or _reference_refresh_due(fx_rows, current)
+            if gaps or refresh_recent:
+                recent_start = end - timedelta(days=FX_MAX_AGE_DAYS)
+                currencies = config.UNIQUE_TICKERS if refresh_recent else gaps
                 with fx_network_mode(True):
-                    get_usd_rates(
-                        list(config.UNIQUE_TICKERS),
-                        end - timedelta(days=FX_MAX_AGE_DAYS), end)
-                status = "error" if _reference_refresh_due(
-                    fx_rates(database), current) else "done"
+                    for currency in currencies:
+                        if currency == config.FX_BASE_CURRENCY:
+                            continue
+                        start = min(recent_start, gaps.get(currency, recent_start))
+                        get_usd_rates([currency], pd.Timestamp(start), pd.Timestamp(end))
+                remaining = _fx_coverage_gaps(fx_rates(database), end)
+                if remaining:
+                    logger.warning("FX refresh left coverage gaps: %s", remaining)
+                status = "error" if remaining else "done"
                 fx_result = {"request": "auto", "status": status}
-            except Exception:
-                logger.exception("Automatic FX refresh failed; cached rates retained")
-                fx_result = {"request": "auto", "status": "error"}
+        except Exception:
+            logger.exception("Automatic FX refresh failed")
+            fx_result = {"request": "auto", "status": "error"}
         if include_cpi and _reference_refresh_due(cpi_observations(database), current):
             try:
                 cpi_result = refresh_official_cpi(database)
