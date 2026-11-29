@@ -2,6 +2,9 @@ from contextlib import nullcontext
 from concurrent.futures import Future
 from datetime import datetime, timezone
 
+import pandas as pd
+import pytest
+
 from src.dashboard import app as app_module
 
 
@@ -22,9 +25,10 @@ def test_refresh_stale_reference_data_refreshes_fx_and_cpi_independently(monkeyp
     monkeypatch.setattr(app_module.config, "is_test_mode", lambda: False)
     monkeypatch.setattr(app_module.config, "use_sqlite_storage", lambda: True)
     monkeypatch.setattr(app_module.config, "active_database_path", lambda: "db")
+    monkeypatch.setattr(app_module.config, "UNIQUE_TICKERS", {"RUB": "₽"})
     fx_rows = iter([
-        [{"fetched_at": "2026-09-01T00:00:00Z"}],
-        [{"fetched_at": "2026-10-07T00:00:00Z"}],
+        [{"currency": "RUB", "date": "2026-09-29", "fetched_at": "2026-09-29T00:00:00Z"}],
+        [{"currency": "RUB", "date": "2026-10-07", "fetched_at": "2026-10-07T00:00:00Z"}],
     ])
     monkeypatch.setattr(app_module, "fx_rates", lambda _database: next(fx_rows))
     monkeypatch.setattr(app_module, "cpi_observations", lambda _database: [
@@ -45,7 +49,7 @@ def test_refresh_stale_reference_data_refreshes_fx_and_cpi_independently(monkeyp
 
     calls.clear()
     monkeypatch.setattr(app_module, "fx_rates", lambda _database: [
-        {"fetched_at": "2026-10-06T00:00:00Z"}])
+        {"currency": "RUB", "date": "2026-10-06", "fetched_at": "2026-10-06T00:00:00Z"}])
     monkeypatch.setattr(app_module, "cpi_observations", lambda _database: [
         {"fetched_at": "2026-09-01T00:00:00Z"}])
 
@@ -54,6 +58,40 @@ def test_refresh_stale_reference_data_refreshes_fx_and_cpi_independently(monkeyp
     assert calls == [("cpi", "db")]
     assert fx_result is app_module.no_update
     assert cpi_result == {"status": "done"}
+
+
+@pytest.mark.parametrize("recent_fetch,force_fx,repaired", [
+    (False, False, True), (True, False, True), (True, True, False),
+])
+def test_fx_refresh_repairs_report_coverage_after_two_week_gap(monkeypatch, recent_fetch, force_fx, repaired):
+    now = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    monkeypatch.setattr(app_module.config, "is_test_mode", lambda: False)
+    monkeypatch.setattr(app_module.config, "use_sqlite_storage", lambda: True)
+    monkeypatch.setattr(app_module.config, "active_database_path", lambda: "db")
+    monkeypatch.setattr(app_module.config, "UNIQUE_TICKERS", {"KZT": "₸", "USD": "$"})
+    monkeypatch.setattr(app_module, "fx_network_mode", lambda enabled: nullcontext())
+    rows = [{"currency": "KZT", "date": "2026-11-13", "fetched_at": "2026-11-13T00:00:00Z"}]
+    recent = {"currency": "KZT", "date": "2026-11-23", "fetched_at": now.isoformat()}
+    if recent_fetch:
+        rows.append(recent)
+    monkeypatch.setattr(app_module, "fx_rates", lambda _database: list(rows))
+    calls = []
+
+    def fetch(currencies, start, end):
+        calls.append((currencies, start, end))
+        rows.append(recent)
+        if repaired and start <= pd.Timestamp("2026-11-20") <= end:
+            rows.append({**recent, "date": "2026-11-20"})
+
+    monkeypatch.setattr(app_module, "get_usd_rates", fetch)
+    result, _ = app_module._refresh_stale_reference_data(now, force_fx=force_fx, include_cpi=False)
+
+    assert calls == [(["KZT"], pd.Timestamp("2026-11-14"), pd.Timestamp("2026-11-29"))]
+    assert result["status"] == ("done" if repaired else "error")
+    if repaired:
+        calls.clear()
+        assert app_module._refresh_stale_reference_data(now, include_cpi=False)[0] is app_module.no_update
+        assert calls == []
 
 
 def test_refresh_stale_reference_data_never_uses_network_in_test_mode(monkeypatch):
